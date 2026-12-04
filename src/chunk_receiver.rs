@@ -14,11 +14,19 @@ pub struct ChunkReceiver {
     file_position: usize,
     chunk_index: i32,
     current_task: Option<JoinHandle<Result<Bytes, Error>>>,
+    /// set after an error, so the stream ends rather than skipping to later chunks
+    failed: bool,
 }
 
 impl ChunkReceiver {
     pub fn new(receiver: Receiver<JoinHandle<Result<Bytes, Error>>>, id: String) -> ChunkReceiver {
-        ChunkReceiver { receiver, id, file_position: 0, chunk_index: 1, current_task: None }
+        ChunkReceiver { receiver, id, file_position: 0, chunk_index: 1, current_task: None, failed: false }
+    }
+
+    fn fail(&mut self) {
+        self.failed = true;
+        self.current_task = None;
+        self.receiver.close();
     }
 
     fn poll_current_task(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<Option<Result<Bytes, Error>>> {
@@ -48,13 +56,13 @@ impl ChunkReceiver {
                                     }
                                 }
                                 Err(e) => {
-                                    self.receiver.close();
+                                    self.fail();
                                     debug!("Error getting chunk data: {:?}", e);
                                     Poll::Ready(Some(Err(e))) // Sending error to the client here
                                 },
                             },
                             Err(e) => {
-                                self.receiver.close();
+                                self.fail();
                                 debug!("Error getting chunk data: {:?}", e);
                                 Poll::Ready(Some(Err(Error::Generic(e.to_string())))) // Sending error to the client here
                             }
@@ -74,6 +82,9 @@ impl ChunkReceiver {
 impl Stream for ChunkReceiver {
     type Item = Result<Bytes, Error>;
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.failed {
+            return Poll::Ready(None);
+        }
         if self.current_task.is_none() {
             match self.receiver.poll_recv(cx) {
                 Poll::Pending => {

@@ -1,9 +1,8 @@
-use std::cmp::min;
-use crate::chunk_getter::{blocking_chunk_getter};
+use std::sync::Arc;
 use crate::chunk_streamer::ChunkGetter;
 use bytes::Bytes;
 use log::{debug, info, warn};
-use self_encryption::{streaming_decrypt, DataMap, Error};
+use self_encryption::{DataMapIndex, Error};
 use tokio::sync::mpsc::Sender;
 use tokio::task::JoinHandle;
 
@@ -11,60 +10,51 @@ pub struct ChunkSender<T> {
     sender: Sender<JoinHandle<Result<Bytes, Error>>>,
     id: String,
     chunk_getter: T,
-    data_map: DataMap
+    index: Arc<DataMapIndex>,
 }
 
-const CHUNK_SIZE: u64 = 4194304;
-
 impl<T: ChunkGetter> ChunkSender<T> {
-    pub fn new(sender: Sender<JoinHandle<Result<Bytes, Error>>>, id: String, chunk_getter: T, data_map: DataMap) -> ChunkSender<T> {
-        ChunkSender { sender, id, chunk_getter, data_map }
+    pub fn new(sender: Sender<JoinHandle<Result<Bytes, Error>>>, id: String, chunk_getter: T, index: Arc<DataMapIndex>) -> ChunkSender<T> {
+        ChunkSender { sender, id, chunk_getter, index }
     }
 
-    pub async fn send(&self, mut range_from: u64, range_to: u64) {
-        let mut chunk_count = 1;
-        let range_to_inclusive = range_to + 1;
-        let len = min(CHUNK_SIZE, range_to_inclusive - range_from);
+    /// Sends one task per chunk overlapping the inclusive range `range_from..=range_to`, in order.
+    ///
+    /// Each task fetches and decrypts its chunk once, then trims it to the requested bytes. The
+    /// range is clamped to the end of the file; a range starting at or past the end sends nothing.
+    /// The channel capacity bounds how many tasks run ahead of the receiver.
+    pub async fn send(&self, range_from: u64, range_to: u64) {
+        let end = range_to.saturating_add(1).min(self.index.file_size());
+        if range_from >= end {
+            debug!("Nothing to send for range_from [{}] to range_to [{}] for ID [{}]", range_from, range_to, self.id);
+            return;
+        }
 
-        while range_from < range_to_inclusive {
-            info!("Async fetch chunk [{}] at range_from [{}] to range_to [{}] using len [{}] for ID [{}], channel capacity [{}] of [{}]",
-                chunk_count, range_from, range_to, len, self.id, self.sender.capacity(), self.sender.max_capacity());
+        for chunk_index in self.index.chunks_overlapping(range_from..end) {
+            let span = self.index.chunk_range(chunk_index);
+            let from = usize::try_from(range_from.max(span.start) - span.start).expect("chunk offset fits usize");
+            let to = usize::try_from(end.min(span.end) - span.start).expect("chunk offset fits usize");
+            let address = self.index.infos()[chunk_index].dst_hash;
+            info!("Async fetch chunk [{}] holding [{:?}], sending [{}..{}] for ID [{}], channel capacity [{}] of [{}]",
+                chunk_index, span, from, to, self.id, self.sender.capacity(), self.sender.max_capacity());
 
-            let local_data_map = self.data_map.clone();
+            let local_index = self.index.clone();
             let local_chunk_getter = self.chunk_getter.clone();
-
-            let join_handle = tokio::task::spawn_blocking(move || {
-                let get_chunk_functor = blocking_chunk_getter(local_chunk_getter);
-                match streaming_decrypt(&local_data_map, &get_chunk_functor) {
-                    Ok(stream) => {
-                        let usize_range_from = usize::try_from(range_from).expect("failed range_from conversion");
-                        let usize_len = usize::try_from(len).expect("failed len conversion");
-                        match stream.get_range(usize_range_from, usize_len) {
-                            Ok(bytes) => {
-                                debug!("get_range({}, {}) returned [{}] bytes of total [{}]",
-                            usize_range_from, usize_len, bytes.len(), stream.file_size());
-                                Ok(bytes)
-                            },
-                            Err(e) => {
-                                debug!("error in stream.get_range: [{}]", e.to_string());
-                                Err(e)
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        warn!("failed to execute streaming_decrypt");
-                        Err(e)
-                    }
-                }
+            let join_handle = tokio::spawn(async move {
+                let content = match local_chunk_getter.chunk_get(&address.0).await {
+                    Ok(Some(chunk)) => chunk.content,
+                    Ok(None) => return Err(Error::Generic(format!("chunk not found: {address:?}"))),
+                    Err(e) => return Err(Error::Generic(e.to_string())),
+                };
+                let plaintext = tokio::task::spawn_blocking(move || local_index.decrypt_chunk(chunk_index, &content))
+                    .await
+                    .map_err(|e| Error::Generic(format!("decrypt task failed: {e}")))??;
+                Ok(plaintext.slice(from..to))
             });
-            let result = self.sender.send(join_handle).await;
-            if result.is_err() {
-                warn!("Send aborted: {}", result.unwrap_err().to_string());
+            if let Err(e) = self.sender.send(join_handle).await {
+                warn!("Send aborted: {}", e);
                 break;
-            };
-
-            range_from += len;
-            chunk_count += 1;
-        };
+            }
+        }
     }
 }
