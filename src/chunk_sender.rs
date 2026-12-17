@@ -2,19 +2,20 @@ use std::sync::Arc;
 use crate::chunk_streamer::ChunkGetter;
 use bytes::Bytes;
 use log::{debug, info, warn};
-use self_encryption::{DataMapIndex, Error};
+use crate::error::{Error, Result};
+use self_encryption::DataMapIndex;
 use tokio::sync::mpsc::Sender;
 use tokio::task::JoinHandle;
 
 pub struct ChunkSender<T> {
-    sender: Sender<JoinHandle<Result<Bytes, Error>>>,
+    sender: Sender<JoinHandle<Result<Bytes>>>,
     id: String,
     chunk_getter: T,
     index: Arc<DataMapIndex>,
 }
 
 impl<T: ChunkGetter> ChunkSender<T> {
-    pub fn new(sender: Sender<JoinHandle<Result<Bytes, Error>>>, id: String, chunk_getter: T, index: Arc<DataMapIndex>) -> ChunkSender<T> {
+    pub fn new(sender: Sender<JoinHandle<Result<Bytes>>>, id: String, chunk_getter: T, index: Arc<DataMapIndex>) -> ChunkSender<T> {
         ChunkSender { sender, id, chunk_getter, index }
     }
 
@@ -41,14 +42,11 @@ impl<T: ChunkGetter> ChunkSender<T> {
             let local_index = self.index.clone();
             let local_chunk_getter = self.chunk_getter.clone();
             let join_handle = tokio::spawn(async move {
-                let content = match local_chunk_getter.chunk_get(&address.0).await {
-                    Ok(Some(chunk)) => chunk.content,
-                    Ok(None) => return Err(Error::Generic(format!("chunk not found: {address:?}"))),
-                    Err(e) => return Err(Error::Generic(e.to_string())),
-                };
+                let result = local_chunk_getter.chunk_get(&address.0).await;
+                let content = Error::from_chunk_get(address.0, result)?;
                 let plaintext = tokio::task::spawn_blocking(move || local_index.decrypt_chunk(chunk_index, &content))
-                    .await
-                    .map_err(|e| Error::Generic(format!("decrypt task failed: {e}")))??;
+                    .await?
+                    .map_err(Error::Decryption)?;
                 Ok(plaintext.slice(from..to))
             });
             if let Err(e) = self.sender.send(join_handle).await {

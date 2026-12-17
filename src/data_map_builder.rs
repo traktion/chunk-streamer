@@ -1,4 +1,4 @@
-use ant_core::data::error::{Error, Result};
+use crate::error::{Error, Result};
 use bytes::Bytes;
 use futures_util::stream::FuturesUnordered;
 use futures_util::StreamExt;
@@ -24,7 +24,7 @@ impl<T: ChunkGetter> DataMapBuilder<T> {
             },
             Err(e) => {
                 info!("Failed to deserialize data_map_bytes: {e:?}");
-                Err(Error::InvalidData("Failed to deserialize data_map_bytes".to_string()))
+                Err(Error::DataMap(format!("failed to deserialize data map: {e}")))
             }
         }
     }
@@ -41,21 +41,14 @@ impl<T: ChunkGetter> DataMapBuilder<T> {
 
                 info!("Fetching chunk {idx}/{total_chunks}({chunk_addr:?})");
 
-                match self.chunk_getter.chunk_get(&chunk_addr.0).await {
-                    Ok(Some(chunk)) => {
+                let result = self.chunk_getter.chunk_get(&chunk_addr.0).await;
+                match Error::from_chunk_get(chunk_addr.0, result) {
+                    Ok(content) => {
                         info!("Successfully fetched chunk {idx}/{total_chunks}({chunk_addr:?})");
-                        Ok(EncryptedChunk {
-                            content: chunk.content,
-                        })
-                    }
-                    Ok(None) => {
-                        error!("Chunk not found: {chunk_addr:?}");
-                        Err(Error::Network("Chunk not found".to_string()))
+                        Ok(EncryptedChunk { content })
                     }
                     Err(err) => {
-                        error!(
-                            "Error fetching chunk {idx}/{total_chunks}({chunk_addr:?}): {err:?}"
-                        );
+                        error!("Error fetching chunk {idx}/{total_chunks}({chunk_addr:?}): {err}");
                         Err(err)
                     }
                 }
@@ -70,7 +63,7 @@ impl<T: ChunkGetter> DataMapBuilder<T> {
 
         let data = self_encryption::decrypt(data_map, &encrypted_chunks).map_err(|e| {
             error!("Error decrypting encrypted_chunks: {e:?}");
-            Error::InvalidData("Error decrypting encrypted_chunks".to_string())
+            Error::Decryption(e)
         })?;
         debug!("Successfully decrypted all {total_chunks} chunks");
 

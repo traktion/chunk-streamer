@@ -2,20 +2,18 @@ use ant_core::data::{DataChunk, XorName};
 use crate::chunk_receiver::ChunkReceiver;
 use crate::chunk_sender::ChunkSender;
 use async_trait::async_trait;
-use ant_core::data::error::{Result};
+use crate::error::{Error, Result};
 use bytes::Bytes;
-use log::warn;
 use self_encryption::{get_root_data_map_parallel, DataMapIndex};
-use ant_core::data::error::Error;
 use std::ops::Range;
 use std::sync::Arc;
 use tokio::sync::mpsc::channel;
-use crate::chunk_getter::blocking_chunk_getter;
+use crate::chunk_getter::{blocking_chunk_getter, FetchFailure};
 use crate::data_map_builder::DataMapBuilder;
 
 #[async_trait]
 pub trait ChunkGetter: Clone + Send + Sync + 'static {
-    async fn chunk_get(&self, address: &XorName) -> Result<Option<DataChunk>>;
+    async fn chunk_get(&self, address: &XorName) -> ant_core::data::error::Result<Option<DataChunk>>;
 }
 
 pub struct ChunkStreamer<T> {
@@ -47,17 +45,13 @@ impl<T: ChunkGetter> ChunkStreamer<T> {
         Ok(ChunkReceiver::new(receiver, self.id.clone()))
     }
 
-    pub async fn get_stream_size(&self) -> usize {
-        match self.resolve_index().await {
-            Ok(Some(index)) => usize::try_from(index.file_size()).unwrap_or(0),
-            Ok(None) => {
-                warn!("failed to build data map from chunk");
-                0
-            },
-            Err(e) => {
-                warn!("failed to resolve data map: {}", e);
-                0
-            }
+    /// Returns the size in bytes of the data. If the data map chunk is not a data map, it is
+    /// treated as raw data and its length is returned. Child (shrunk) data maps are resolved to
+    /// their root data map first, which may fetch chunks.
+    pub async fn get_stream_size(&self) -> Result<u64> {
+        match self.resolve_index().await? {
+            Some(index) => Ok(index.file_size()),
+            None => Ok(self.data_map_chunk_bytes.len() as u64),
         }
     }
 
@@ -84,20 +78,23 @@ impl<T: ChunkGetter> ChunkStreamer<T> {
         };
         let local_chunk_getter = self.chunk_getter.clone();
         let download_threads = self.download_threads;
+        let failure = FetchFailure::default();
+        let local_failure = failure.clone();
 
-        let join_handle = tokio::task::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || {
             let root_data_map = if data_map.is_child() {
-                let get_chunk_functor = blocking_chunk_getter(local_chunk_getter, download_threads);
+                let get_chunk_functor = blocking_chunk_getter(local_chunk_getter, download_threads, local_failure);
                 get_root_data_map_parallel(data_map, &get_chunk_functor)?
             } else {
                 data_map
             };
             DataMapIndex::new(&root_data_map)
-        });
-        match join_handle.await {
-            Ok(Ok(index)) => Ok(Some(Arc::new(index))),
-            Ok(Err(e)) => Err(Error::InvalidData(format!("failed to resolve data map: {e}"))),
-            Err(e) => Err(Error::InvalidData(format!("failed to join resolve data map task: {e}"))),
+        }).await?;
+        match result {
+            Ok(index) => Ok(Some(Arc::new(index))),
+            // report the typed fetch error rather than self_encryption's flattened copy of it
+            Err(e) => Err(failure.lock().unwrap().take()
+                .unwrap_or_else(|| Error::DataMap(format!("failed to resolve data map: {e}")))),
         }
     }
 }
@@ -105,19 +102,25 @@ impl<T: ChunkGetter> ChunkStreamer<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use self_encryption::{encrypt, hash::content_hash, MAX_CHUNK_SIZE};
 
     #[derive(Clone)]
     struct MemoryChunkGetter {
         chunks: Arc<HashMap<[u8; 32], Bytes>>,
+        /// chunks whose fetch returns an error
+        failing: Arc<HashSet<[u8; 32]>>,
         fetches: Arc<AtomicUsize>,
     }
 
     impl MemoryChunkGetter {
         fn new(chunks: HashMap<[u8; 32], Bytes>) -> Self {
-            MemoryChunkGetter { chunks: Arc::new(chunks), fetches: Arc::new(AtomicUsize::new(0)) }
+            Self::with_failing(chunks, HashSet::new())
+        }
+
+        fn with_failing(chunks: HashMap<[u8; 32], Bytes>, failing: HashSet<[u8; 32]>) -> Self {
+            MemoryChunkGetter { chunks: Arc::new(chunks), failing: Arc::new(failing), fetches: Arc::new(AtomicUsize::new(0)) }
         }
 
         fn take_fetches(&self) -> usize {
@@ -127,8 +130,11 @@ mod tests {
 
     #[async_trait]
     impl ChunkGetter for MemoryChunkGetter {
-        async fn chunk_get(&self, address: &XorName) -> Result<Option<DataChunk>> {
+        async fn chunk_get(&self, address: &XorName) -> ant_core::data::error::Result<Option<DataChunk>> {
             self.fetches.fetch_add(1, Ordering::SeqCst);
+            if self.failing.contains(address) {
+                return Err(ant_core::data::error::Error::Network("connection reset".to_string()));
+            }
             Ok(self.chunks.get(address).map(|content| DataChunk::new(*address, content.clone())))
         }
     }
@@ -146,7 +152,7 @@ mod tests {
         ChunkStreamer::new("test".to_string(), data_map_bytes, MemoryChunkGetter::new(chunks), 4)
     }
 
-    async fn read_items(streamer: &ChunkStreamer<MemoryChunkGetter>, from: u64, to: u64) -> Vec<std::result::Result<Bytes, self_encryption::Error>> {
+    async fn read_items(streamer: &ChunkStreamer<MemoryChunkGetter>, from: u64, to: u64) -> Vec<Result<Bytes>> {
         let mut receiver = streamer.open(from, to).await.unwrap();
         let mut items = Vec::new();
         while let Some(item) = futures::StreamExt::next(&mut receiver).await {
@@ -192,7 +198,7 @@ mod tests {
         // the last chunk holds only the remainder, so a fixed-size tail read would straddle two chunks
         let last = ranges.last().unwrap();
         assert_eq!(last.end - last.start, 5);
-        assert_eq!(streamer.get_stream_size().await as u64, ranges.last().unwrap().end);
+        assert_eq!(streamer.get_stream_size().await.unwrap(), ranges.last().unwrap().end);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -297,23 +303,84 @@ mod tests {
         assert_eq!(streamer.chunk_getter.take_fetches(), resolve_fetches + 4);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_open_missing_content_chunk_errors() {
-        let file_size = 3 * MAX_CHUNK_SIZE + 5;
+    /// Encrypts a 4 chunk file (so its data map is a child data map), returning its data map
+    /// bytes, its chunks and the address of a content (non data map) chunk.
+    fn child_map_fixture(file_size: usize) -> (Bytes, HashMap<[u8; 32], Bytes>, [u8; 32]) {
         let (data_map, encrypted_chunks) = encrypt(test_bytes(file_size)).unwrap();
+        assert!(data_map.is_child());
         let map_chunks: Vec<_> = data_map.infos().iter().map(|info| info.dst_hash.0).collect();
-        let mut chunks = encrypted_chunks.into_iter()
+        let chunks = encrypted_chunks.into_iter()
             .map(|chunk| (content_hash(&chunk.content).0, chunk.content))
             .collect::<HashMap<_, _>>();
         let content_chunk = *chunks.keys().find(|addr| !map_chunks.contains(addr)).unwrap();
-        chunks.remove(&content_chunk);
         let data_map_bytes = Bytes::from(rmp_serde::to_vec(&data_map).unwrap());
+        (data_map_bytes, chunks, content_chunk)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_open_missing_content_chunk_errors() {
+        let file_size = 3 * MAX_CHUNK_SIZE + 5;
+        let (data_map_bytes, mut chunks, content_chunk) = child_map_fixture(file_size);
+        chunks.remove(&content_chunk);
         let streamer = ChunkStreamer::new("missing".to_string(), data_map_bytes, MemoryChunkGetter::new(chunks), 4);
 
         let items = read_items(&streamer, 0, file_size as u64 - 1).await;
         // the error ends the stream
-        assert!(items.last().unwrap().is_err());
         assert_eq!(items.iter().filter(|item| item.is_err()).count(), 1);
+        match items.last().unwrap() {
+            Err(Error::ChunkNotFound { address }) => assert_eq!(*address, content_chunk),
+            other => panic!("expected ChunkNotFound, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_open_failed_content_chunk_fetch_errors() {
+        let file_size = 3 * MAX_CHUNK_SIZE + 5;
+        let (data_map_bytes, chunks, content_chunk) = child_map_fixture(file_size);
+        let getter = MemoryChunkGetter::with_failing(chunks, HashSet::from([content_chunk]));
+        let streamer = ChunkStreamer::new("failing".to_string(), data_map_bytes, getter, 4);
+
+        let items = read_items(&streamer, 0, file_size as u64 - 1).await;
+        // the error ends the stream
+        assert_eq!(items.iter().filter(|item| item.is_err()).count(), 1);
+        match items.last().unwrap() {
+            Err(error @ Error::ChunkFetch { address, source }) => {
+                assert_eq!(*address, content_chunk);
+                assert!(matches!(source, ant_core::data::error::Error::Network(m) if m == "connection reset"));
+                assert!(std::error::Error::source(error).is_some());
+            }
+            other => panic!("expected ChunkFetch, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_get_stream_size_raw_chunk() {
+        let raw = Bytes::from_static(b"not a data map");
+        let streamer = ChunkStreamer::new("raw".to_string(), raw.clone(), MemoryChunkGetter::new(HashMap::new()), 4);
+        assert_eq!(streamer.get_stream_size().await.unwrap(), raw.len() as u64);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_get_stream_size_small_file() {
+        let streamer = streamer_for(test_bytes(3000));
+        assert_eq!(streamer.get_stream_size().await.unwrap(), 3000);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_get_stream_size_unresolvable_data_map_errors() {
+        let (data_map_bytes, _, _) = child_map_fixture(3 * MAX_CHUNK_SIZE + 5);
+        let streamer = ChunkStreamer::new("missing".to_string(), data_map_bytes, MemoryChunkGetter::new(HashMap::new()), 4);
+        assert!(matches!(streamer.get_stream_size().await, Err(Error::ChunkNotFound { .. })));
+        assert!(matches!(streamer.get_chunk_ranges().await, Err(Error::ChunkNotFound { .. })));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_get_stream_size_failed_data_map_fetch_errors() {
+        let (data_map_bytes, chunks, _) = child_map_fixture(3 * MAX_CHUNK_SIZE + 5);
+        let failing = chunks.keys().copied().collect();
+        let getter = MemoryChunkGetter::with_failing(chunks, failing);
+        let streamer = ChunkStreamer::new("failing".to_string(), data_map_bytes, getter, 4);
+        assert!(matches!(streamer.get_stream_size().await, Err(Error::ChunkFetch { .. })));
     }
 
     #[tokio::test(flavor = "multi_thread")]

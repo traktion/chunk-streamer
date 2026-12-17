@@ -4,22 +4,22 @@ use bytes::Bytes;
 use futures::Stream;
 use futures_util::{FutureExt};
 use log::{debug, info};
-use self_encryption::Error;
+use crate::error::{Error, Result};
 use tokio::sync::mpsc::{Receiver};
 use tokio::task::{JoinHandle};
 
 pub struct ChunkReceiver {
-    receiver: Receiver<JoinHandle<Result<Bytes, Error>>>,
+    receiver: Receiver<JoinHandle<Result<Bytes>>>,
     id: String,
     file_position: usize,
     chunk_index: i32,
-    current_task: Option<JoinHandle<Result<Bytes, Error>>>,
+    current_task: Option<JoinHandle<Result<Bytes>>>,
     /// set after an error, so the stream ends rather than skipping to later chunks
     failed: bool,
 }
 
 impl ChunkReceiver {
-    pub fn new(receiver: Receiver<JoinHandle<Result<Bytes, Error>>>, id: String) -> ChunkReceiver {
+    pub fn new(receiver: Receiver<JoinHandle<Result<Bytes>>>, id: String) -> ChunkReceiver {
         ChunkReceiver { receiver, id, file_position: 0, chunk_index: 1, current_task: None, failed: false }
     }
 
@@ -29,7 +29,7 @@ impl ChunkReceiver {
         self.receiver.close();
     }
 
-    fn poll_current_task(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<Option<Result<Bytes, Error>>> {
+    fn poll_current_task(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<Option<Result<Bytes>>> {
         match self.current_task.as_mut() {
             Some(join_handle) => {
                 match join_handle.poll_unpin(cx) {
@@ -64,7 +64,7 @@ impl ChunkReceiver {
                             Err(e) => {
                                 self.fail();
                                 debug!("Error getting chunk data: {:?}", e);
-                                Poll::Ready(Some(Err(Error::Generic(e.to_string())))) // Sending error to the client here
+                                Poll::Ready(Some(Err(Error::from(e)))) // Sending error to the client here
                             }
                         }
                     },
@@ -80,7 +80,7 @@ impl ChunkReceiver {
 }
 
 impl Stream for ChunkReceiver {
-    type Item = Result<Bytes, Error>;
+    type Item = Result<Bytes>;
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         if self.failed {
             return Poll::Ready(None);
