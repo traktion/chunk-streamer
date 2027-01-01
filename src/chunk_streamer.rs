@@ -4,12 +4,11 @@ use crate::chunk_sender::ChunkSender;
 use async_trait::async_trait;
 use crate::error::{Error, Result};
 use bytes::Bytes;
-use self_encryption::{get_root_data_map_parallel, DataMapIndex};
+use self_encryption::{get_root_data_map_parallel, DataMap, DataMapIndex};
 use std::ops::Range;
 use std::sync::Arc;
 use tokio::sync::mpsc::channel;
 use crate::chunk_getter::{blocking_chunk_getter, FetchFailure};
-use crate::data_map_builder::DataMapBuilder;
 
 #[async_trait]
 pub trait ChunkGetter: Clone + Send + Sync + 'static {
@@ -71,10 +70,8 @@ impl<T: ChunkGetter> ChunkStreamer<T> {
     /// Indexes the root data map, resolving a child (shrunk) data map first, which fetches its
     /// chunks. Returns `None` if the data map chunk is not a data map (i.e. it is raw data).
     async fn resolve_index(&self) -> Result<Option<Arc<DataMapIndex>>> {
-        let data_map_builder = DataMapBuilder::new(self.chunk_getter.clone(), self.download_threads);
-        let data_map = match data_map_builder.get_data_map_from_bytes(&self.data_map_chunk_bytes).await {
-            Ok(data_map) => data_map,
-            Err(_) => return Ok(None),
+        let Ok(data_map) = rmp_serde::from_slice::<DataMap>(&self.data_map_chunk_bytes) else {
+            return Ok(None);
         };
         let local_chunk_getter = self.chunk_getter.clone();
         let download_threads = self.download_threads;

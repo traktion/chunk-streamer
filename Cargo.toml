@@ -1,12 +1,12 @@
 [package]
 name = "chunk-streamer"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2024"
 authors = ["Paul Green"]
 description = "Chunk Streamer library streams Autonomi data as a futures::stream"
 readme = "README.md"
 repository = "https://github.com/traktion/chunk-streamer"
-license = "GPL-3.0"
+license = "MIT OR Apache-2.0"
 keywords = ["autonomi"]
 categories = ["network-programming"]
 exclude = [".github", ".gitignore", "target/"]
